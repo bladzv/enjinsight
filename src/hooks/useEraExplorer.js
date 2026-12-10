@@ -11,6 +11,7 @@
 import { useReducer, useCallback, useRef, useEffect } from 'react'
 import { loadEraCsvRows } from '../utils/eraCache.js'
 import { WS_CONNECT_TIMEOUT_MS, WS_CALL_TIMEOUT_MS } from '../constants.js'
+import { TIMESTAMP_NOW_KEY, decodeTimestampMs } from '../utils/substrate.js'
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 const WSS            = 'wss://rpc.relay.blockchain.enjin.io'
@@ -22,8 +23,6 @@ const SESSION_LEN    = 2400
 const HISTORY_DEPTH  = 84
 const ERA_START_ITEM = 'ErasStartSessionIndex'
 const CSV_PATH       = '/relay-era-reference.csv'
-// twox128("Timestamp") + twox128("Now") — queried to get UTC dates during era lookup
-const TIMESTAMP_NOW_KEY = '0xf0c365c3cf59d671eb72da0e7a4113c49f1f0515f462cdcf84e0f1d6045dfcbb'
 
 const STAKING_CANDIDATES = ['Staking','EnjinStaking','ParachainStaking','RelayStaking','PoAStaking']
 const STAKING_ERA_ITEM   = ['ActiveEra','CurrentEra','active_era','current_era']
@@ -72,17 +71,6 @@ function decodeActiveEra(hex){
   return null
 }
 function decodeU32(hex){ if(!hex)return null;const b=h2b(hex);return b.length>=4?u32LE(b,0):null }
-
-/** Decode Timestamp.Now (u64 little-endian) → ms since epoch as Number. */
-function decodeTimestampMs(hex) {
-  if (!hex || hex === '0x') return null
-  const s = hex.startsWith('0x') ? hex.slice(2) : hex
-  if (s.length < 16) return null
-  let v = 0n
-  for (let i = 0; i < 8; i++)
-    v |= BigInt(parseInt(s.slice(i * 2, i * 2 + 2), 16)) << BigInt(i * 8)
-  return Number(v)
-}
 
 function tsToUtcString(ms) {
   return new Date(ms).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC')

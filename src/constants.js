@@ -124,6 +124,13 @@ export const MAX_RPC_CALLS         = 2000   // upper cap on block-range query si
 // multiplies out. Balance Viewer has had MAX_RPC_CALLS since day one; this is
 // the equivalent guard for the reward path.
 export const MAX_REWARD_RPC_CALLS  = 2000
+// Reward History payout search, per era: blocks after the era boundary read
+// for nominationPools reward events. Payouts land a variable distance after
+// the boundary (eras 1266–1268 paid at +41…+50), so the range must be wide; a
+// pool still unmatched at the cap is reported as skipped, never as zero.
+export const REWARD_SCAN_MAX       = 200    // ≈20 min of 6 s blocks
+// Once every pool has a match, stop after this many blocks with no match.
+export const REWARD_SCAN_QUIET     = 20
 export const CHART_MAX_PTS         = 250    // decimate chart data above this many points
 export const MAX_IMPORT_MB         = 10     // maximum import file size in megabytes (legacy Balance/Reward exports)
 // Staking Cadence and Infusion Checker exports are nested (per-validator/pool

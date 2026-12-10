@@ -44,3 +44,8 @@ docs/motion-examples-full.md
 
 # Generated data — indexer output regenerated locally, not committed
 indexer/
+
+# Local run reports and backups — may hold wallet addresses; never commit.
+reports/
+src/utils/__fixtures__/
+*.local.test.js

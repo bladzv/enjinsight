@@ -178,6 +178,7 @@ ENDPOINTS = {
     "extrinsics":      "/api/v2/scan/extrinsics",
     "extrinsicParams": "/api/scan/extrinsic/params",
     "events":          "/api/v2/scan/events",
+    "eventParams":     "/api/scan/event/params",
 }
 ALLOWED_PATHS: Set[str] = set(ENDPOINTS.values())
 
@@ -198,7 +199,11 @@ PLANCK_PER_ENJ   = 10 ** 18
 MAX_WEB_ERA_COUNT = 7
 COLLECTION_ID    = 1          # sENJ multi-token collection
 ERAS_PER_YEAR    = 365
-EVENT_SCAN_AFTER = 40         # blocks after era boundary to scan for rewards
+# Payout search range per era — keep in step with REWARD_SCAN_MAX in
+# src/constants.js. Payouts land a variable distance after the boundary (eras
+# 1266-1268 paid at +41...+50); the old fixed +40 window silently dropped them.
+REWARD_SCAN_MAX  = 200        # blocks after the era boundary
+EVENT_PARAMS_BATCH = 100      # event_index values per /api/scan/event/params call (verified 100 works)
 CONSECUTIVE_MISS_THRESHOLD = 3
 
 API_DELAY_MS   = 1.0          # seconds between Subscan requests
@@ -961,18 +966,37 @@ class SubscanClient:
             page += 1
         return pool_ids
 
-    def fetch_events_in_range(self, block_range: str) -> List[dict]:
+    def fetch_events_in_range(self, block_range: str, module: str = "", event_id: str = "") -> List[dict]:
+        """List events in a block range. The list carries no params — see fetch_event_params."""
         all_events, page = [], 0
+        body = {"block_range": block_range}
+        if module:
+            body["module"] = module
+        if event_id:
+            body["event_id"] = event_id
         while True:
             # row>25 is rejected with 403 row_limit_exceeded on the free plan.
-            data = self.post(ENDPOINTS["events"],
-                             {"block_range": block_range, "page": page, "row": SUBSCAN_MAX_ROW})
+            data = self.post(ENDPOINTS["events"], {**body, "page": page, "row": SUBSCAN_MAX_ROW})
             evts = data.get("data", {}).get("events") or []
             all_events.extend(evts)
             if len(evts) < SUBSCAN_MAX_ROW:
                 break
             page += 1
         return all_events
+
+    def fetch_event_params(self, event_indices: List[str]) -> Dict[str, list]:
+        """event_index -> params list. Raises if Subscan omits any requested event."""
+        out: Dict[str, list] = {}
+        for i in range(0, len(event_indices), EVENT_PARAMS_BATCH):
+            batch = event_indices[i:i + EVENT_PARAMS_BATCH]
+            data = self.post(ENDPOINTS["eventParams"], {"event_index": batch})
+            for item in data.get("data") or []:
+                if isinstance(item, dict) and item.get("event_index"):
+                    out[str(item["event_index"])] = item.get("params") or []
+            missing = [ix for ix in batch if ix not in out]
+            if missing:
+                raise RuntimeError(f"Subscan returned no params for {len(missing)} event(s), e.g. {missing[0]}")
+        return out
 
 
 class EthereumInfusionClient:
@@ -3035,139 +3059,149 @@ async def _reward_history_run(address: str, start_era: int, end_era: int,
 
     await rpc.close()
 
-    # Phase 4: Scan reward events (Subscan events API)
-    log_line("INFO", f"─── Phase 4: Scanning reward events for {len(era_pool_data)} pairs ───")
+    # Phase 4: Scan reward events (Subscan events API), one pass per era.
+    # Every pool held in an era is paid in the same blocks after the boundary,
+    # so each era's events are fetched once and routed by pool_id.
+    log_line("INFO", f"─── Phase 4: Scanning reward events for {len(era_pool_data)} pairs "
+                     f"(+0…+{REWARD_SCAN_MAX} blocks per era) ───")
     results: List[dict] = []
     accumulated_by_pool: Dict[int, int] = {}
+    skipped: List[Tuple[int, int, str]] = []
 
+    eras_in_order: List[int] = []
+    by_era: Dict[int, List[dict]] = {}
     for item in era_pool_data:
+        if item["era"] not in by_era:
+            by_era[item["era"]] = []
+            eras_in_order.append(item["era"])
+        by_era[item["era"]].append(item)
+
+    for era in eras_in_order:
         if _stop_event.is_set():
             log_line("WARN", "Scan stopped early by user.")
             break
-        era        = item["era"]
-        pool       = item["pool"]
-        mem_bal    = item["memberBalance"]
-        pool_sup   = item["poolSupply"]
-        act_stake  = item["activeStake"]
-        event_start = item["eraEndBoundary"]
-        event_end   = event_start + EVENT_SCAN_AFTER
+        items       = by_era[era]
+        event_start = items[0]["eraEndBoundary"]
+        event_end   = event_start + REWARD_SCAN_MAX
         block_range = f"{event_start}-{event_end}"
+        pool_ids    = [it["pool"]["poolId"] for it in items]
 
-        reinvested = _find_reinvested_subscan(subscan, pool["poolId"], era, block_range)
+        try:
+            rewards = _scan_era_rewards_subscan(subscan, era, pool_ids, block_range)
+            fetch_error = None
+        except Exception as e:
+            rewards, fetch_error = {}, e
+            log_line("WARN", f"Era {era}: reward events could not be read for {block_range} — {e}")
 
-        if reinvested == 0:
-            log_line("INFO", f"Era {era} Pool #{pool['poolId']}: no reward events in {block_range}")
-            continue
+        for item in items:
+            pool       = item["pool"]
+            mem_bal    = item["memberBalance"]
+            pool_sup   = item["poolSupply"]
+            act_stake  = item["activeStake"]
 
-        reward = (mem_bal * reinvested) // pool_sup if pool_sup else 0
+            if fetch_error is not None:
+                skipped.append((era, pool["poolId"], "read failed"))
+                log_line("WARN", f"Era {era} Pool #{pool['poolId']}: reward data unavailable — row omitted, not zero.")
+                continue
+            if pool["poolId"] not in rewards:
+                skipped.append((era, pool["poolId"], "payout not found"))
+                log_line("WARN", f"Era {era} Pool #{pool['poolId']}: no payout found in blocks {block_range} — row skipped.")
+                continue
 
-        apy_denom    = act_stake if act_stake > 0 else pool_sup
-        per_era_gain = reinvested / apy_denom if apy_denom else 0
-        ratio        = 1 + per_era_gain
-        apy          = (ratio ** ERAS_PER_YEAR - 1) * 100
+            reinvested = rewards[pool["poolId"]]
+            if reinvested == 0:
+                log_line("INFO", f"Era {era} Pool #{pool['poolId']}: payout events net to 0 ENJ after commission.")
+                continue
 
-        accumulated_by_pool[pool["poolId"]] = accumulated_by_pool.get(pool["poolId"], 0) + reward
-        pool_label = f"#{pool['poolId']}" + (f" — {pool['metadata']}" if pool["metadata"] else "")
+            reward = (mem_bal * reinvested) // pool_sup if pool_sup else 0
 
-        results.append({
-            "era":           era,
-            "poolId":        pool["poolId"],
-            "poolLabel":     pool_label,
-            "memberBalance": mem_bal,
-            "poolSupply":    pool_sup,
-            "activeStake":   act_stake,
-            "reinvested":    reinvested,
-            "reward":        reward,
-            "accumulated":   accumulated_by_pool[pool["poolId"]],
-            "apy":           apy,
-            "eraStartBlock": item["eraStartBlock"],
-            "startDateUtc":  item["startDateUtc"],
-        })
-        log_line("OK", f"Era {era} Pool #{pool['poolId']}: reward {fmt_enj(reward)} (APY ~{apy:.2f}%)")
+            apy_denom    = act_stake if act_stake > 0 else pool_sup
+            per_era_gain = reinvested / apy_denom if apy_denom else 0
+            ratio        = 1 + per_era_gain
+            apy          = (ratio ** ERAS_PER_YEAR - 1) * 100
+
+            accumulated_by_pool[pool["poolId"]] = accumulated_by_pool.get(pool["poolId"], 0) + reward
+            pool_label = f"#{pool['poolId']}" + (f" — {pool['metadata']}" if pool["metadata"] else "")
+
+            results.append({
+                "era":           era,
+                "poolId":        pool["poolId"],
+                "poolLabel":     pool_label,
+                "memberBalance": mem_bal,
+                "poolSupply":    pool_sup,
+                "activeStake":   act_stake,
+                "reinvested":    reinvested,
+                "reward":        reward,
+                "accumulated":   accumulated_by_pool[pool["poolId"]],
+                "apy":           apy,
+                "eraStartBlock": item["eraStartBlock"],
+                "startDateUtc":  item["startDateUtc"],
+            })
+            log_line("OK", f"Era {era} Pool #{pool['poolId']}: reward {fmt_enj(reward)} (APY ~{apy:.2f}%)")
+
+    if skipped:
+        log_line("WARN", f"{len(skipped)} era×pool reward(s) not included — totals are a lower bound:")
+        for era, pool_id, why in skipped:
+            log_line("WARN", f"  Era {era} Pool #{pool_id}: {why}")
 
     return results
 
-def _find_reinvested_subscan(subscan: SubscanClient, pool_id: int, era: int,
-                              block_range: str) -> int:
-    """Scan Subscan events in block_range for NominationPools reward events."""
-    try:
-        events = subscan.fetch_events_in_range(block_range)
-    except Exception as e:
-        log_line("WARN", f"Events fetch failed for era {era} pool #{pool_id}: {e}")
-        return 0
+def _scan_era_rewards_subscan(subscan: SubscanClient, era: int, pool_ids: List[int],
+                              block_range: str) -> Dict[int, int]:
+    """
+    Sum net reinvested ENJ per pool for `era` from NominationPools events in
+    block_range. Mirrors scanEraRewards() in src/utils/rewardEvents.js.
 
-    def norm(k): return str(k or "").lower().replace(r"[^a-z0-9]", "")
-    def parse_params(raw):
-        if not raw: return []
-        if isinstance(raw, (list, dict)): return raw
-        if isinstance(raw, str):
-            try: return json.loads(raw)
-            except Exception: return []
-        return []
-    def extract(params, names, fallback=None):
-        wanted = {n.lower().replace("_","") for n in names}
-        if isinstance(params, list):
-            for item in params:
-                if isinstance(item, dict):
-                    k = str(item.get("name") or item.get("key") or "").lower().replace("_","")
-                    if k in wanted:
-                        return item.get("value")
-            if fallback is not None and len(params) > fallback:
-                item = params[fallback]
-                return item.get("value") if isinstance(item, dict) else item
-        if isinstance(params, dict):
-            for k, v in params.items():
-                if k.lower().replace("_","") in wanted:
-                    return v
+    Returns {pool_id: reinvested} for pools with at least one matching event;
+    a pool absent from the result had no payout in range. Raises on any
+    Subscan failure — the caller reports the era's rows as unreadable rather
+    than as zero.
+    """
+    wanted = set(pool_ids)
+    listed: List[dict] = []
+    for event_id in ("EraRewardsProcessed", "RewardPaid"):
+        listed.extend(subscan.fetch_events_in_range(block_range, module="nominationpools", event_id=event_id))
+    if not listed:
+        return {}
+    params_by_index = subscan.fetch_event_params([str(e.get("event_index")) for e in listed])
+
+    def param(params: list, name: str, pos: int):
+        for item in params:
+            if isinstance(item, dict) and str(item.get("name", "")).lower() == name:
+                return item.get("value")
+        if len(params) > pos and isinstance(params[pos], dict):
+            return params[pos].get("value")
         return None
 
-    def to_int(v):
-        if v is None: return None
-        try: return int(str(v).replace(",","").replace(" ",""))
-        except Exception: return None
-    def to_bigint(v):
-        if v is None: return 0
-        try: return int(str(v).replace(",","").replace(" ",""))
-        except Exception: return 0
+    def to_int(v) -> Optional[int]:
+        if v is None:
+            return None
+        try:
+            return int(str(v).replace(",", "").strip(), 0)
+        except ValueError:
+            return None
 
-    total = 0
-    total_offset = 0
-
-    for ev in sorted(events, key=lambda e: safe_int(e.get("block_num") or e.get("block_height"))):
-        name = str(ev.get("event_id") or ev.get("event_name") or "").strip().lower()
-        is_era_processed = (name == "erarewardsprocessed")
-        is_reward_paid   = (name == "rewardpaid")
-        if not is_era_processed and not is_reward_paid:
+    totals: Dict[int, int] = {}
+    final: Set[int] = set()
+    for ev in listed:
+        params  = params_by_index.get(str(ev.get("event_index")), [])
+        ev_pool = to_int(param(params, "pool_id", 0))
+        ev_era  = to_int(param(params, "era", 1))
+        if ev_era != era or ev_pool not in wanted:
             continue
-
-        params = parse_params(ev.get("params"))
-        ev_pool = to_int(extract(params, ["pool_id", "poolId"], 0))
-        ev_era  = to_int(extract(params, ["era", "era_index", "eraIndex"], 1))
-        if ev_pool is None or ev_era is None or ev_pool != pool_id:
-            continue
-
-        if is_era_processed and ev_era == era:
-            raw_amt = extract(params, ["reinvested"], 2)
-            return to_bigint(raw_amt)
-
-        if is_reward_paid:
-            reward  = to_bigint(extract(params, ["reward"], 3))
-            comm_raw = extract(params, ["commission"], 4)
-            comm_amt = 0
-            if comm_raw is not None:
-                if isinstance(comm_raw, dict):
-                    comm_amt = to_bigint(comm_raw.get("amount"))
-                else:
-                    comm_amt = to_bigint(comm_raw)
-            # Net of commission — only this amount actually compounds into the pool.
+        name = str(ev.get("event_id") or "").lower()
+        if name == "erarewardsprocessed":
+            # Canonical single event — supersedes any RewardPaid sum.
+            totals[ev_pool] = to_int(param(params, "reinvested", 2)) or 0
+            final.add(ev_pool)
+        elif name == "rewardpaid" and ev_pool not in final:
+            reward   = to_int(param(params, "reward", 3)) or 0
+            comm_raw = param(params, "commission", 4)
+            comm_amt = (to_int(comm_raw.get("amount")) or 0) if isinstance(comm_raw, dict) else 0
+            # Net of commission — only this amount compounds into the pool.
             # See docs/nomination_pool_reward_accounting_fix.md.
-            s = max(reward - comm_amt, 0)
-            if ev_era == era:
-                total += s
-            elif ev_era == era + 1:
-                total_offset += s
-
-    return total if total > 0 else total_offset
+            totals[ev_pool] = totals.get(ev_pool, 0) + max(reward - comm_amt, 0)
+    return totals
 
 def tool_reward_history(subscan: SubscanClient, era_csv: Dict[int, dict]) -> None:
     cprint("\n[bold cyan]── Reward History Viewer ──[/bold cyan]")
