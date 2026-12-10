@@ -8,8 +8,10 @@
  *  3. Discover pool memberships from chain RPC (BondedPools + TokenAccounts).
  *     Optional history mode augments pool IDs from Subscan extrinsics.
  *  4. For each era × pool: read member balance + total pool supply via archive RPC.
- *  5. For each era × pool with non-zero balance: scan the ~40 blocks after
- *     the era boundary and aggregate NominationPools reward events.
+ *  5. For each era: read the blocks after the era boundary once (up to
+ *     REWARD_SCAN_MAX) and route NominationPools reward events to every pool
+ *     the wallet held — see src/utils/rewardEvents.js. A pool with no payout
+ *     in that range is skipped and reported, never counted as zero.
  *  6. Reward = (memberBalance × reinvested) / poolSupply.
  *     APY    = ((poolSupply + reinvested) / poolSupply)^365 − 1.
  */
@@ -17,18 +19,19 @@ import { useReducer, useCallback, useRef, useEffect } from 'react'
 import {
   WS_CONNECT_TIMEOUT_MS,
   PLANCK_PER_ENJ,
-  API_DELAY_MS,
   MAX_REWARD_ERA_SPAN,
+  REWARD_SCAN_MAX,
   MAX_REWARD_RPC_CALLS,
 } from '../constants.js'
 import { WsProvider, ApiPromise } from '@polkadot/api'
-import { validateWsEndpoint, buildTokenAccountKey, buildTokenKey, decodeCompactFirst, buildBondedPoolsPrefix, poolIdFromBondedPoolsKey, computePoolBondedAccountId, buildStakingLedgerKey, decodeStakingLedgerActive } from '../utils/substrate.js'
+import { validateWsEndpoint, buildTokenAccountKey, buildTokenKey, decodeCompactFirst, buildBondedPoolsPrefix, poolIdFromBondedPoolsKey, computePoolBondedAccountId, buildStakingLedgerKey, decodeStakingLedgerActive, TIMESTAMP_NOW_KEY, decodeTimestampMs } from '../utils/substrate.js'
+import { scanEraRewards } from '../utils/rewardEvents.js'
 import {
   fetchHistoricalPoolIds, fetchAllPools, delay, enqueueRequest,
   resetSubscanRequestCount, readSubscanRequestCount,
 } from '../utils/api.js'
 import { nowHHMMSS } from '../utils/format.js'
-import { netReinvested, poolRate, memberEraReward } from '../utils/rewardMath.js'
+import { poolRate, memberEraReward } from '../utils/rewardMath.js'
 import { SubstrateRPC } from '../utils/rpc.js'
 import { loadEraCsvRows } from '../utils/eraCache.js'
 
@@ -36,7 +39,11 @@ import { loadEraCsvRows } from '../utils/eraCache.js'
 const ARCHIVE_WSS    = 'wss://archive.relay.blockchain.enjin.io'
 const COLLECTION_ID  = 1n          // sENJ multi-token collection
 const ERAS_PER_YEAR  = 365
-const EVENT_SCAN_AFTER = 40        // python parity: scan_start..(scan_start+40) inclusive
+// Block reads during the payout scan: attempts per block before it counts as
+// failed, and how long to wait for the event socket to come back after a drop
+// (WsProvider retries the connection every WS_CONNECT_TIMEOUT_MS).
+const BLOCK_READ_ATTEMPTS  = 3
+const RECONNECT_WAIT_MS    = WS_CONNECT_TIMEOUT_MS * 3
 const CSV_PATHS      = ['/relay-era-reference.csv']
 
 // Rate-delta watchdog thresholds.
@@ -125,6 +132,9 @@ const initialState = {
   progress: null,      // {phases:[...]}
   csvCount: 0,
   errorMsg: null,
+  // Era×pool rewards left out of `results`: [{era, poolId, poolLabel,
+  // reason: 'not-found'|'read-failed', scanFrom, scanTo, estimatedReward?}]
+  skipped:  [],
 }
 
 function reducer(state, action) {
@@ -141,7 +151,7 @@ function reducer(state, action) {
       // Uncapped — see TerminalLog, which windows what it renders.
       return { ...state, logs: [...state.logs, action.payload] }
     case 'DONE':
-      return { ...state, status: RH_STATUS.DONE, results: action.results, progress: action.progress ?? state.progress }
+      return { ...state, status: RH_STATUS.DONE, results: action.results, skipped: action.skipped ?? [], progress: action.progress ?? state.progress }
     case 'STOP':
       return { ...state, status: RH_STATUS.STOPPED, progress: action.progress ?? state.progress }
     case 'ERROR':
@@ -267,82 +277,6 @@ export function useRewardHistory() {
     return memberPools
   }
 
-  function toIntLoose(v) {
-    if (v == null) return null
-    if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : null
-    if (typeof v === 'bigint') return Number(v)
-    if (typeof v === 'string') {
-      const parsed = parseBigIntLoose(v)
-      if (parsed == null) return null
-      const n = Number(parsed)
-      return Number.isFinite(n) ? Math.trunc(n) : null
-    }
-    if (typeof v === 'object') {
-      if ('value' in v) return toIntLoose(v.value)
-      if ('index' in v) return toIntLoose(v.index)
-      if ('amount' in v) return toIntLoose(v.amount)
-    }
-    return null
-  }
-
-  function parseBigIntLoose(raw) {
-    if (typeof raw !== 'string') return null
-    const s = raw.trim()
-    if (!s) return null
-
-    // Common codec JSON form for U128 on this chain is hex ("0x...").
-    if (/^-?0x[0-9a-f]+$/i.test(s)) {
-      try { return BigInt(s) } catch { return null }
-    }
-
-    // Decimal strings may include separators.
-    const cleaned = s.replace(/[,_\s]/g, '')
-    if (/^-?\d+$/.test(cleaned)) {
-      try { return BigInt(cleaned) } catch { return null }
-    }
-
-    // Last-resort fallback for malformed strings with extra characters.
-    const digitsOnly = cleaned.replace(/[^0-9-]/g, '')
-    if (/^-?\d+$/.test(digitsOnly)) {
-      try { return BigInt(digitsOnly) } catch { return null }
-    }
-
-    return null
-  }
-
-  function toBigIntLoose(v) {
-    if (v == null) return 0n
-    if (typeof v === 'bigint') return v
-    if (typeof v === 'number') return Number.isFinite(v) ? BigInt(Math.trunc(v)) : 0n
-    if (typeof v === 'string') {
-      return parseBigIntLoose(v) ?? 0n
-    }
-    if (Array.isArray(v)) {
-      if (v.length >= 2) return toBigIntLoose(v[1])
-      if (v.length === 1) return toBigIntLoose(v[0])
-      return 0n
-    }
-    if (typeof v === 'object') {
-      if ('amount' in v) return toBigIntLoose(v.amount)
-      if ('value' in v) return toBigIntLoose(v.value)
-      if ('commission' in v) return toBigIntLoose(v.commission)
-      if (typeof v.toString === 'function') return toBigIntLoose(v.toString())
-    }
-    return 0n
-  }
-
-  function eventField(obj, keys, fallback = null) {
-    if (Array.isArray(obj)) {
-      return fallback != null ? obj[fallback] : undefined
-    }
-    if (obj && typeof obj === 'object') {
-      for (const k of keys) {
-        if (Object.prototype.hasOwnProperty.call(obj, k)) return obj[k]
-      }
-    }
-    return undefined
-  }
-
   async function openRpcEventApi(endpoint) {
     const provider = new WsProvider(endpoint, WS_CONNECT_TIMEOUT_MS)
     const api = await ApiPromise.create({
@@ -360,70 +294,49 @@ export function useRewardHistory() {
     }
   }
 
-  // Mirrors staking-rewards-rpc.py find_reinvested() via direct RPC event reads.
-  async function findReinvestedViaRpc(eventApi, poolId, era, eventStart, eventEnd, signal) {
-    let total = 0n
-    // A bare `catch { continue }` here hid systemic failures: if reading events
-    // broke for every block, the scan reported "no reward events found" and a
-    // total of 0 ENJ with no error anywhere. Track failures so a window that
-    // fails outright is raised instead of being reported as an empty result.
-    let attempted = 0
-    let failed = 0
-    let firstError = null
+  // Resolve once the event API's socket is back, or reject on timeout/abort.
+  function waitForConnected(api, signal) {
+    return new Promise((resolve, reject) => {
+      if (api.isConnected) { resolve(); return }
+      let timer = null
+      const cleanup = () => {
+        clearTimeout(timer)
+        api.off?.('connected', onConnected)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onConnected = () => { cleanup(); resolve() }
+      const onAbort = () => { cleanup(); reject(new Error('Aborted')) }
+      timer = setTimeout(() => {
+        cleanup()
+        reject(new Error(`archive node did not reconnect within ${RECONNECT_WAIT_MS / 1000}s`))
+      }, RECONNECT_WAIT_MS)
+      api.on('connected', onConnected)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
 
-    for (let blk = eventStart; blk <= eventEnd; blk++) {
+  // Read one block's events. A dropped socket used to fail every remaining
+  // block of the run; now each read waits for the provider's auto-reconnect
+  // and retries with backoff before the block counts as failed. The caller
+  // (scanEraRewards) turns a failed block into failed pools, never into zero.
+  async function readBlockEvents(api, blk, signal) {
+    let lastError = null
+    for (let attempt = 0; attempt < BLOCK_READ_ATTEMPTS; attempt++) {
       if (signal?.aborted) throw new Error('Aborted')
-
-      let events
-      attempted++
       try {
-        const blockHash = await eventApi.rpc.chain.getBlockHash(blk)
+        if (!api.isConnected) await waitForConnected(api, signal)
+        const blockHash = await api.rpc.chain.getBlockHash(blk)
         // `api.query.system.events.at(hash)` is the removed legacy form; the
         // supported equivalent is a decorated API at that block.
-        const atBlock = await eventApi.at(blockHash)
-        events = await atBlock.query.system.events()
+        const atBlock = await api.at(blockHash)
+        return await atBlock.query.system.events()
       } catch (e) {
-        failed++
-        if (!firstError) firstError = e
-        continue
-      }
-
-      for (const rec of events) {
-        try {
-          const sec = String(rec?.event?.section ?? '')
-          const meth = String(rec?.event?.method ?? '')
-          if (sec !== 'nominationPools') continue
-
-          const data = rec?.event?.data?.toJSON?.() ?? rec?.event?.data ?? []
-          const evPool = toIntLoose(eventField(data, ['pool_id', 'poolId'], 0))
-          const evEra = toIntLoose(eventField(data, ['era', 'era_index', 'eraIndex'], 1))
-          if (evPool !== poolId || evEra !== era) continue
-
-          if (meth === 'EraRewardsProcessed') {
-            const reinvested = toBigIntLoose(eventField(data, ['reinvested'], 2))
-            return reinvested
-          }
-
-          if (meth === 'RewardPaid') {
-            const reward = toBigIntLoose(eventField(data, ['reward'], 3))
-            const comm = toBigIntLoose(eventField(data, ['commission'], 4))
-            // Net of commission — see src/utils/rewardMath.js for on-chain semantics.
-            total += netReinvested(reward, comm)
-          }
-        } catch {
-          // best-effort per event; continue scanning
-        }
+        if (signal?.aborted || e?.message === 'Aborted') throw new Error('Aborted', { cause: e })
+        lastError = e
+        if (attempt < BLOCK_READ_ATTEMPTS - 1) await delay(500 * 2 ** attempt)
       }
     }
-
-    // Every block in the window failed to read — that is an error, not a result.
-    if (attempted > 0 && failed === attempted) {
-      throw new Error(
-        `Could not read events for blocks ${eventStart}-${eventEnd} (${failed}/${attempted} failed): ${firstError?.message || 'unknown error'}`,
-      )
-    }
-
-    return total
+    throw lastError ?? new Error(`could not read block ${blk}`)
   }
 
   async function eraAtBlock(rpc, blockNumber) {
@@ -695,11 +608,24 @@ export function useRewardHistory() {
 
           const existing = getEraRow(eraCache, era) || {}
           const hash = existing.startBlockHash || await rpc.call('chain_getBlockHash', [found]).catch(() => null)
+          // The CSV carries each era's start date; an era resolved here needs it
+          // read from Timestamp.Now at its start block, or the export's
+          // era_date_utc column is left blank.
+          let startDateUtc = existing.startDateUtc || null
+          if (!startDateUtc && hash) {
+            try {
+              const ms = decodeTimestampMs(await rpc.call('state_getStorage', [TIMESTAMP_NOW_KEY, hash]))
+              if (ms) startDateUtc = new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z')
+            } catch (e) {
+              if (signal.aborted) { dispatch({ type: 'STOP' }); return }
+              logFn('INFO', `Era ${era}: start date unavailable (${e.message}); the date column stays blank.`)
+            }
+          }
           eraCache[era] = {
             ...existing,
             startBlock: found,
             startBlockHash: hash || existing.startBlockHash || null,
-            startDateUtc: existing.startDateUtc || null,
+            startDateUtc,
             endBlock: toPosInt(existing.endBlock),
             endDateUtc: existing.endDateUtc || null,
           }
@@ -966,86 +892,117 @@ export function useRewardHistory() {
         Promise.resolve(eventApiHandle.close?.()).catch(() => {})
       }, { once: true })
 
-      // ── Phase 4: Scan reward events around era boundaries ──────────────
-      logPhase('rewards', 'INFO', `for ${eraPoolData.length} era+pool pair(s)`)
+      // ── Phase 4: Scan reward payouts, one pass per era ──────────────────
+      // Every pool the wallet held in an era is paid in the same stretch of
+      // blocks after the era boundary, so each era's blocks are read once and
+      // events are routed by pool (src/utils/rewardEvents.js). The old per-pool
+      // fixed 41-block window both re-read the same blocks per pool and missed
+      // payouts landing later than +40 (eras 1266–1268 paid at +41…+50).
+      logPhase('rewards', 'INFO', `for ${eraPoolData.length} era+pool pair(s), up to ${REWARD_SCAN_MAX} blocks per era`)
       const results = []
       const accumulatedByPool = {}
-      // Counts era+pool pairs whose reward events could not be read at all, so a
+      // Counts era+pool pairs whose payout blocks could not all be read, so a
       // partial scan cannot be mistaken for a complete one at the end.
       let rewardFetchFailures = 0
+      const skipped = []
 
-      for (let i = 0; i < eraPoolData.length; i++) {
+      const pairsByEra = new Map()
+      for (const d of eraPoolData) {
+        if (!pairsByEra.has(d.era)) pairsByEra.set(d.era, [])
+        pairsByEra.get(d.era).push(d)
+      }
+
+      let rewardsCompleted = 0
+      for (const [era, pairs] of pairsByEra) {
         if (signal.aborted) { dispatch({ type: 'STOP' }); return }
 
-        const { era, pool, memberBalance, poolSupply, activeStake, startBlock, eraEndBoundary, startDateUtc } = eraPoolData[i]
-
-        const eventStart = eraEndBoundary
-        const eventEnd   = eventStart + EVENT_SCAN_AFTER
-
-        // Mirrors Python's find_reinvested(): query NominationPools events by pool_id + era
-        // in the ~40 blocks after the era boundary. Checks EraRewardsProcessed first,
-        // falls back to summing RewardPaid net of commission across all validators.
-        let reinvested = 0n
-        let rewardFetchFailed = false
+        const scanFrom = pairs[0].eraEndBoundary
+        let scan
         try {
-          reinvested = await findReinvestedViaRpc(
-            eventApiHandle.api, pool.poolId, era, eventStart, eventEnd, signal,
-          )
+          scan = await scanEraRewards({
+            era,
+            poolIds: pairs.map(d => d.pool.poolId),
+            start: scanFrom,
+            signal,
+            readBlockEvents: blk => readBlockEvents(eventApiHandle.api, blk, signal),
+          })
         } catch (e) {
-          if (signal.aborted) { dispatch({ type: 'STOP' }); return }
-          rewardFetchFailed = true
-          rewardFetchFailures++
-          logFn('WARN', `Era ${era} Pool #${pool.poolId}: reward fetch failed — ${e.message}`)
+          // scanEraRewards records read failures per block and only throws on abort.
+          if (signal.aborted || e.message === 'Aborted') { dispatch({ type: 'STOP' }); return }
+          throw e
+        }
+        const scanTo = scan.lastBlock
+
+        if (scan.failedBlocks.length > 0) {
+          logFn('WARN',
+            `Era ${era}: ${scan.failedBlocks.length} block(s) in ${scanFrom}-${scanTo} could not be read after ` +
+            `${BLOCK_READ_ATTEMPTS} attempts (first: ${scan.failedBlocks[0]}).`)
+        } else {
+          logFn('INFO', `Era ${era}: payout blocks ${scanFrom}-${scanTo} scanned (+0…+${scanTo - scanFrom}).`)
         }
 
-        if (reinvested === 0n) {
-          // Distinguish "the chain reported no rewards" from "we could not read
-          // the chain". Both used to print the same reassuring message.
-          logFn(
-            rewardFetchFailed ? 'WARN' : 'INFO',
-            rewardFetchFailed
-              ? `Era ${era} Pool #${pool.poolId}: reward data unavailable for blocks ${eventStart}-${eventEnd} — this row is omitted, not zero.`
-              : `Era ${era} Pool #${pool.poolId}: no reward events found in blocks ${eventStart}-${eventEnd}.`,
-          )
-          patchPhase('rewards', { completed: i + 1 })
-          syncProgress()
-          continue
+        for (const d of pairs) {
+          const { pool, memberBalance, poolSupply, activeStake, startBlock, startDateUtc } = d
+          const poolLabel = pool.metadata ? `#${pool.poolId} — ${pool.metadata}` : `#${pool.poolId}`
+
+          if (scan.failed.includes(pool.poolId)) {
+            rewardFetchFailures++
+            skipped.push({ era, poolId: pool.poolId, poolLabel, reason: 'read-failed', scanFrom, scanTo })
+            logFn('WARN',
+              `Era ${era} Pool #${pool.poolId}: reward data incomplete — ${scan.failedBlocks.length} unreadable block(s) ` +
+              `in ${scanFrom}-${scanTo}. This row is omitted, not zero.`)
+            continue
+          }
+          if (scan.unresolved.includes(pool.poolId)) {
+            skipped.push({ era, poolId: pool.poolId, poolLabel, reason: 'not-found', scanFrom, scanTo })
+            logFn('WARN',
+              `Era ${era} Pool #${pool.poolId}: no payout found in blocks ${scanFrom}-${scanTo} ` +
+              `(expected range +0…+${REWARD_SCAN_MAX}). This row is skipped.`)
+            continue
+          }
+
+          const reinvested = scan.rewards.get(pool.poolId) ?? 0n
+          const offsets = (scan.blocks.get(pool.poolId) ?? []).map(b => `+${b - scanFrom}`).join(', ')
+          if (reinvested === 0n) {
+            logFn('INFO', `Era ${era} Pool #${pool.poolId}: payout event(s) at ${offsets} net to 0 ENJ after commission — no row.`)
+            continue
+          }
+
+          // reward = (memberBalance × reinvested) / poolSupply
+          const reward = (memberBalance * reinvested) / poolSupply
+
+          // APY: use activeStake (actual ENJ bonded) as denominator when available.
+          // Fallback to poolSupply (sENJ points) if ledger fetch failed.
+          // Compute via scaled BigInt division to avoid Number precision loss.
+          const RATIO_PREC = 1_000_000_000n
+          const apyDenom = activeStake > 0n ? activeStake : poolSupply
+          const perEraGainScaled = apyDenom > 0n ? (reinvested * RATIO_PREC) / apyDenom : 0n
+          const ratio = 1 + Number(perEraGainScaled) / Number(RATIO_PREC)
+          const apy   = (Math.pow(ratio, ERAS_PER_YEAR) - 1) * 100
+
+          accumulatedByPool[pool.poolId] = (accumulatedByPool[pool.poolId] ?? 0n) + reward
+
+          results.push({
+            era,
+            poolId:       pool.poolId,
+            poolLabel,
+            memberBalance,
+            poolSupply,
+            activeStake,
+            reinvested,
+            reward,
+            accumulated:  accumulatedByPool[pool.poolId],
+            apy,
+            eraStartBlock:   startBlock,
+            eraStartDateUtc: startDateUtc,
+          })
+          logFn('OK', `Era ${era} Pool #${pool.poolId}: reward ${fmtEnj(reward)} ENJ (APY ~${apy.toFixed(2)}%, paid at ${offsets})`)
         }
 
-        // reward = (memberBalance × reinvested) / poolSupply
-        const reward = (memberBalance * reinvested) / poolSupply
-
-        // APY: use activeStake (actual ENJ bonded) as denominator when available.
-        // Fallback to poolSupply (sENJ points) if ledger fetch failed.
-        // Compute via scaled BigInt division to avoid Number precision loss.
-        const RATIO_PREC = 1_000_000_000n
-        const apyDenom = activeStake > 0n ? activeStake : poolSupply
-        const perEraGainScaled = apyDenom > 0n ? (reinvested * RATIO_PREC) / apyDenom : 0n
-        const ratio = 1 + Number(perEraGainScaled) / Number(RATIO_PREC)
-        const apy   = (Math.pow(ratio, ERAS_PER_YEAR) - 1) * 100
-
-        accumulatedByPool[pool.poolId] = (accumulatedByPool[pool.poolId] ?? 0n) + reward
-
-        results.push({
-          era,
-          poolId:       pool.poolId,
-          poolLabel:    pool.metadata ? `#${pool.poolId} — ${pool.metadata}` : `#${pool.poolId}`,
-          memberBalance,
-          poolSupply,
-          activeStake,
-          reinvested,
-          reward,
-          accumulated:  accumulatedByPool[pool.poolId],
-          apy,
-          eraStartBlock:   startBlock,
-          eraStartDateUtc: startDateUtc,
-        })
         dispatch({ type: 'SET_RESULTS', results: [...results] })
-
-        logFn('OK', `Era ${era} Pool #${pool.poolId}: reward ${fmtEnj(reward)} ENJ (APY ~${apy.toFixed(2)}%)`)
-        patchPhase('rewards', { completed: i + 1 })
+        rewardsCompleted += pairs.length
+        patchPhase('rewards', { completed: rewardsCompleted })
         syncProgress()
-        await delay(API_DELAY_MS)
       }
 
       patchPhase('rewards', { status: 'completed' })
@@ -1085,11 +1042,13 @@ export function useRewardHistory() {
       // is rate(start of N+1) − rate(start of N). The SUCCESSOR era's rate is required, not the
       // predecessor's. Balances here are all read at each era's start block.
       try {
+        // Rates come from every era×pool the wallet held, not only rows with a
+        // reward, so a skipped pair can still be explained below.
         const rateByKey = new Map()
-        for (const r of results) {
+        for (const d of eraPoolData) {
           // activeStake === 0n means the staking-ledger read failed — rate is unknown, not zero.
-          if (r.activeStake > 0n && r.poolSupply > 0n) {
-            rateByKey.set(`${r.poolId}:${r.era}`, poolRate(r.activeStake, r.poolSupply))
+          if (d.activeStake > 0n && d.poolSupply > 0n) {
+            rateByKey.set(`${d.pool.poolId}:${d.era}`, poolRate(d.activeStake, d.poolSupply))
           }
         }
 
@@ -1098,7 +1057,7 @@ export function useRewardHistory() {
         // needed). Era endEra+1's boundary was already resolved into eraCache earlier.
         const succEra  = endEra + 1
         const succHash = getEraRow(eraCache, succEra)?.startBlockHash ?? null
-        const succPoolIds = [...new Set(results.filter(r => r.era === endEra).map(r => r.poolId))]
+        const succPoolIds = [...new Set(eraPoolData.filter(d => d.era === endEra).map(d => d.pool.poolId))]
 
         if (succHash) {
           for (const poolId of succPoolIds) {
@@ -1148,7 +1107,31 @@ export function useRewardHistory() {
             logFn('WARN',
               `Era ${r.era} Pool #${r.poolId}: reward cross-check differs by ${absPct.toFixed(1)}% ` +
               `(shown ${fmtEnj(r.reward)} vs rate-derived ${fmtEnj(rateDeltaReward)} ENJ). ` +
-              `Likely a reward payout outside the ${EVENT_SCAN_AFTER}-block scan window, or mid-era pool churn.`)
+              `Likely a second payout outside the ${REWARD_SCAN_MAX}-block expected range, or mid-era pool churn.`)
+          }
+        }
+
+        // Skipped pairs have no row to compare, so the check above cannot see
+        // them. Use the same rate movement to say whether a reward was paid
+        // (and roughly how much) or whether the pool simply earned nothing yet.
+        for (const sk of skipped) {
+          const cur = rateByKey.get(`${sk.poolId}:${sk.era}`)
+          const nxt = rateByKey.get(`${sk.poolId}:${sk.era + 1}`)
+          const held = eraPoolData.find(d => d.era === sk.era && d.pool.poolId === sk.poolId)
+          if (cur === undefined || nxt === undefined || !held) {
+            logFn('INFO', `Era ${sk.era} Pool #${sk.poolId}: cannot estimate the skipped reward (no pool rate for era ${sk.era + 1}).`)
+            continue
+          }
+          const delta = nxt - cur
+          if (delta > 0n) {
+            sk.estimatedReward = memberEraReward(held.memberBalance, delta)
+            logFn('WARN',
+              `Era ${sk.era} Pool #${sk.poolId}: stake grew by ≈${fmtEnj(sk.estimatedReward)} ENJ but ` +
+              (sk.reason === 'read-failed'
+                ? `blocks ${sk.scanFrom}-${sk.scanTo} could not all be read; skipped.`
+                : `no payout was found in blocks ${sk.scanFrom}-${sk.scanTo}; skipped (paid outside the expected range).`))
+          } else {
+            logFn('INFO', `Era ${sk.era} Pool #${sk.poolId}: pool rate did not rise into era ${sk.era + 1} — likely no payout yet, or no reward this era.`)
           }
         }
 
@@ -1196,8 +1179,15 @@ export function useRewardHistory() {
           `${rewardFetchFailures} era+pool pair(s) could not be read and are missing from this total — it is a lower bound, not a complete figure.`,
         )
       }
+      const notFound = skipped.filter(sk => sk.reason === 'not-found').length
+      if (notFound > 0) {
+        logFn(
+          'WARN',
+          `${notFound} reward(s) skipped: payout not found in the expected block range (+0…+${REWARD_SCAN_MAX}). The total is a lower bound.`,
+        )
+      }
       logFn('INFO', `${readSubscanRequestCount()} Subscan requests used this run.`)
-      dispatch({ type: 'DONE', results })
+      dispatch({ type: 'DONE', results, skipped })
 
     } catch (e) {
       if (signal.aborted || e.message === 'Aborted') {
@@ -1214,8 +1204,8 @@ export function useRewardHistory() {
       if (eventApiRef.current === eventApiHandle) eventApiRef.current = null
       if (abortRef.current === ctrl) abortRef.current = null
     }
-    // findEraStartBlock/findReinvestedViaRpc (and everything they call:
-    // eraAtBlock, toIntLoose, toBigIntLoose, eventField, parseBigIntLoose) are
+    // findEraStartBlock/readBlockEvents (and everything they call:
+    // eraAtBlock, waitForConnected) are
     // pure — parameter-driven only, no closure over hook state/props/refs — so
     // they cannot go stale despite being recreated on every render. Adding them
     // here would only make `run` itself unstable across every render for no

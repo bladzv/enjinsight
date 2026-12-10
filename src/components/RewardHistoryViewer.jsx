@@ -26,7 +26,7 @@ import TerminalLog from './TerminalLog.jsx'
 import ToolInfoSection from './ToolInfoSection.jsx'
 import RewardImportPanel from './RewardImportPanel.jsx'
 import ToolModeStrip from './ToolModeStrip.jsx'
-import { PLANCK_PER_ENJ, SUBSCAN_HISTORY_DAYS, MAX_SCAN_DAYS, MAX_REWARD_ERA_SPAN } from '../constants.js'
+import { PLANCK_PER_ENJ, SUBSCAN_HISTORY_DAYS, MAX_SCAN_DAYS, MAX_REWARD_ERA_SPAN, REWARD_SCAN_MAX } from '../constants.js'
 import { aesEncryptLabelled, downloadFile, safeFilename, defaultRewardFilename, parseBigInt, splitCsvRow } from '../utils/balanceExport.js'
 import { SCAN_SCHEMAS, SCHEMA_LABELS, envelopeHeader, readLegacyHeader } from '../utils/scanEnvelope.js'
 import Spinner from './Spinner.jsx'
@@ -139,6 +139,52 @@ function fmtEnj(planck) {
   const frac  = String(planck % PLANCK_PER_ENJ).padStart(18, '0').slice(0, 6)
   return `${whole.toLocaleString()}.${frac}`
 }
+// Era×pool rewards the scan left out. Listed by name so the user knows the
+// totals are a lower bound and which rows to expect once the payout-block
+// index exists (docs/reward-block-index-proposal.md, Step 2).
+const SKIPPED_LIST_MAX = 10
+
+function SkippedRewardsBanner({ skipped }) {
+  // The live region stays mounted so screen readers announce content added to
+  // it; a region that mounts already filled is often not read out.
+  const count = skipped?.length ?? 0
+  const notFound = count ? skipped.filter(s => s.reason === 'not-found').length : 0
+  const failed = count - notFound
+  const fmtBlock = n => (Number.isFinite(n) ? n.toLocaleString('en') : '?')
+  return (
+    <div role="status" aria-live="polite">
+      {count > 0 && (
+        <div className="rounded-sm bg-warning/5 p-4 border border-warning/30 space-y-2">
+          <p id="rh-skipped-title" className="text-sm font-semibold text-warning">
+            {count} era×pool reward{count === 1 ? '' : 's'} not included — totals are a lower bound
+          </p>
+          <p className="text-xs text-text-secondary">
+            {notFound > 0 && <>{notFound} payout{notFound === 1 ? ' was' : 's were'} not found in the expected block range (+0…+{REWARD_SCAN_MAX} blocks after the era ended). </>}
+            {failed > 0 && <>{failed} could not be read from the archive node. </>}
+            Run the scan again later, or see the log for each pair.
+          </p>
+          {/* A long scan can skip many pairs: list the first few and point to
+              the log for the rest, so the banner never buries the results. */}
+          <ul aria-labelledby="rh-skipped-title" className="text-xs font-mono text-text-secondary space-y-1.5">
+            {skipped.slice(0, SKIPPED_LIST_MAX).map(s => (
+              <li key={`${s.era}:${s.poolId}`} className="break-words [overflow-wrap:anywhere]">
+                <span className="text-text">Era {s.era} · {s.poolLabel}</span>
+                <span className="block">
+                  {s.reason === 'not-found' ? 'Payout not found' : 'Read failed'} in blocks {fmtBlock(s.scanFrom)}–{fmtBlock(s.scanTo)}
+                  {s.estimatedReward != null && <> · ≈{fmtEnj(s.estimatedReward)} ENJ by stake growth</>}
+                </span>
+              </li>
+            ))}
+            {count > SKIPPED_LIST_MAX && (
+              <li>+{count - SKIPPED_LIST_MAX} more — see the log for the full list.</li>
+            )}
+          </ul>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function fmtApy(apy) {
   if (!Number.isFinite(apy) || apy <= 0) return '—'
   return `${apy.toFixed(2)}%`
@@ -1113,7 +1159,7 @@ const RH_SIMPLE_STEPS = [
 ]
 
 export default function RewardHistoryViewer({ onScanStateChange, simpleMode = false }) {
-  const { status, results, logs, progress, errorMsg, run, stop, reset, log } = useRewardHistory()
+  const { status, results, skipped, logs, progress, errorMsg, run, stop, reset, log } = useRewardHistory()
 
   const [tab,       setTab]      = useState('query')  // 'query' | 'import'
   const [address,   setAddress]  = useState('')
@@ -1355,6 +1401,7 @@ export default function RewardHistoryViewer({ onScanStateChange, simpleMode = fa
         <p className="mt-2"><span className="font-semibold text-text">Enjin Wallet may show different values.</span> The wallet derives reward figures from its own data pipeline and may reflect claimable balances or rounding differently from the era-by-era archive reconstruction used here.</p>
         <p className="mt-2"><span className="font-semibold text-text">Historical figures corrected.</span> Reward, Cumulative, and APY figures shown before this fix were overstated for eras after the pool commission mechanism launched — the calculation mistakenly added the pool operator's commission instead of subtracting it. Figures shown now are net of commission and correct; if you saved or exported numbers earlier, they may be higher than the current values.</p>
         <p className="mt-2"><span className="font-semibold text-text">APY is now ENJ-denominated.</span> APY previously divided by the pool's sENJ share supply because the pool's bonded-stake lookup was silently failing. It now divides by the actual bonded ENJ, which is the correct unit. Since 1 sENJ is worth well over 1 ENJ in mature pools, APY figures are roughly half what this tool showed before — the lower numbers are the accurate ones.</p>
+        <p className="mt-2"><span className="font-semibold text-text">Payout search range.</span> Each era's pool payouts are looked for in the {REWARD_SCAN_MAX} blocks (about 20 minutes) after the era ends. A payout outside that range is left out and listed in a warning, so totals are then a lower bound — never a silent zero.</p>
         <p className="mt-2"><span className="font-semibold text-text">Tax note.</span> Tax treatment depends on your jurisdiction and activity history. Use this tool as a research aid, not tax advice.</p>
       </ToolInfoSection>
 
@@ -1789,6 +1836,9 @@ export default function RewardHistoryViewer({ onScanStateChange, simpleMode = fa
           </p>
         </div>
       )}
+
+      {/* Computed runs only: an import carries no record of what was skipped. */}
+      {!importedResults && <SkippedRewardsBanner skipped={isDone || isStopped ? skipped : []} />}
 
       {/* Independent of showResults, which additionally requires
           activeResults.length > 0 — this bar must appear from the first

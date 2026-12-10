@@ -76,9 +76,15 @@ The Reward History Viewer uses two live data sources plus one static reference:
 from chain events in the block window immediately after the era boundary:
 
 ```js
-const eventStart = eraEndBoundary            // first block of era N+1
-const eventEnd   = eventStart + 40           // 41-block window
+const scanFrom = eraEndBoundary              // first block of era N+1
+const scanMax  = scanFrom + REWARD_SCAN_MAX  // 200 blocks, src/constants.js
 ```
+
+Each era's blocks are read **once** for every pool the wallet held, and events are routed by
+`pool_id` (`scanEraRewards()` in `src/utils/rewardEvents.js`). The scan stops early once every
+pool has a match and `REWARD_SCAN_QUIET` (20) blocks since the last match held nothing. Until
+December 2026 this was a fixed 41-block window per pool, which missed payouts landing at
++41…+50 (eras 1266–1268).
 
 Two event shapes are handled, depending on the runtime version of the era being scanned:
 
@@ -298,10 +304,12 @@ negligible will be materially wrong.
 
 ### When reinvested appears too low
 
-- If no reward events are found in the 41-block scan window, the viewer logs
-  _"no reward events found in blocks X–Y"_ and **skips that era/pool row entirely**. A payout
-  landing more than 40 blocks after the era boundary therefore produces a *missing row* rather
-  than a visibly wrong number.
+- If no payout is found within `REWARD_SCAN_MAX` blocks of the era boundary, the row is
+  **skipped, never counted as zero**: the log names the pair, the rate-delta watchdog estimates
+  the missing reward from stake growth when it can, and the results show a warning banner
+  listing every skipped pair (totals are then a lower bound).
+- If any block in the range cannot be read after retries, every pool of that era not already
+  final is treated the same way ("read failed") — a partial read is never reported as a sum.
 - Slash eras reduce the pool's bonded stake. `netReinvested()` and `memberEraReward()` both clamp
   at zero rather than reporting negative rewards.
 
@@ -318,16 +326,15 @@ negligible will be materially wrong.
 | `apy = (1 + reinvested/activeStake)^365 − 1` | ✅ Correct | Uses bonded `activeStake` for unit matching; falls back to `poolSupply` if the ledger read fails |
 | `rollingApy` (15-era sliding window) | ✅ Correct | Smooths single-era spikes |
 | `decodeCompactFirst` | ✅ Correct | MultiTokens balances are SCALE compact, not u128+Option. Supersedes `decodeU128OptionFirst` |
-| Reinvested via archive RPC event scan | ⚠️ Window-limited | Accurate when events land within 40 blocks of the era boundary; otherwise the row is skipped |
+| Reinvested via archive RPC event scan | ✅ Bounded | Per-era scan up to +200 blocks; a payout outside that range is skipped and reported, never zero |
 
 ### Recommended future improvements
 
-1. **Rate-delta watchdog.** Compute `memberEraReward(points, changeInRate)` alongside the
-   displayed pro-rata figure and warn when the two diverge. Two independent methods disagreeing
-   is exactly the signal that would have caught the commission defect immediately.
-2. **Harden the event scan window.** The fixed 40-block window silently drops rows when a payout
-   lands late. Widening it, or falling back to the rate-delta figure, would close that gap.
-3. **Cap `perEraReturn`** at a reasonable maximum (e.g. 5%) to filter out outlier eras
+1. **Payout block index.** Record each era's payout block range so scans read exactly those
+   blocks and old eras with late payouts (up to era 624) resolve — see
+   `docs/reward-block-index-proposal.md` Step 2. (The rate-delta watchdog and a bounded scan
+   range are done.)
+2. **Cap `perEraReturn`** at a reasonable maximum (e.g. 5%) to filter out outlier eras
    caused by bridge payouts or anomalous events.
 
 ---

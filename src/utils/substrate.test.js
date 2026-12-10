@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
-  decodeCompactFirst, decodeU128First, computePoolBondedAccountId,
+  decodeCompactFirst, decodeTimestampMs, decodeU128First, computePoolBondedAccountId,
   POOL_ACCOUNT_BONDED, POOL_ACCOUNT_REWARD,
   fromHex, toHex, ss58Decode, buildStorageKey,
   decodeAccountInfo, decodeCompactAt, decodeStakingLedgerActive,
@@ -200,5 +200,21 @@ describe('decodeStakingLedgerActive', () => {
     expect(decodeStakingLedgerActive('0x')).toBe(0n)
     expect(decodeStakingLedgerActive('0xzz')).toBe(0n)
     expect(decodeStakingLedgerActive('0x' + '00'.repeat(10))).toBe(0n)
+  })
+})
+
+describe('decodeTimestampMs', () => {
+  it('decodes Timestamp.Now (u64 LE) — era 1268 start, 2026-12-08T19:13:54Z', () => {
+    const ms = 1796757234000n
+    const hex = '0x' + Array.from({ length: 8 }, (_, i) => ((ms >> BigInt(8 * i)) & 0xffn).toString(16).padStart(2, '0')).join('')
+    expect(decodeTimestampMs(hex)).toBe(Number(ms))
+    expect(new Date(decodeTimestampMs(hex)).toISOString()).toBe('2026-12-08T19:13:54.000Z')
+  })
+
+  it('returns null for empty, short or non-hex input', () => {
+    expect(decodeTimestampMs(null)).toBeNull()
+    expect(decodeTimestampMs('0x')).toBeNull()
+    expect(decodeTimestampMs('0x1234')).toBeNull()
+    expect(decodeTimestampMs('0xzzzzzzzzzzzzzzzz')).toBeNull()
   })
 })

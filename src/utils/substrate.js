@@ -499,3 +499,18 @@ export function decodeStakingLedgerActive(hex) {
   }
 }
 
+
+// ── Timestamp.Now ──────────────────────────────────────────────────────────
+// twox128("Timestamp") + twox128("Now"). Read at a block hash to date that block.
+export const TIMESTAMP_NOW_KEY = '0xf0c365c3cf59d671eb72da0e7a4113c49f1f0515f462cdcf84e0f1d6045dfcbb'
+
+/** Decode Timestamp.Now (u64 little-endian) → ms since epoch as Number, or null. */
+export function decodeTimestampMs(hex) {
+  if (typeof hex !== 'string' || hex === '0x') return null
+  const s = hex.startsWith('0x') ? hex.slice(2) : hex
+  if (s.length < 16 || !/^[0-9a-f]+$/i.test(s.slice(0, 16))) return null
+  let v = 0n
+  for (let i = 0; i < 8; i++)
+    v |= BigInt(parseInt(s.slice(i * 2, i * 2 + 2), 16)) << BigInt(i * 8)
+  return Number(v)
+}

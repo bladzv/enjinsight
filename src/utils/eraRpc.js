@@ -17,11 +17,10 @@
  *           all keys are hardcoded Substrate well-known keys.
  */
 import { SubstrateRPC } from './rpc.js'
+import { TIMESTAMP_NOW_KEY, decodeTimestampMs } from './substrate.js'
 
 // twox128("Staking") + twox128("ActiveEra") — verified on Enjin relay chain
 const STAKING_ACTIVE_ERA_KEY = '0x5f3e4907f716ac89b6347d15ececedca487df464e44a534ba6b0cbb32407b587'
-// twox128("Timestamp") + twox128("Now")
-const TIMESTAMP_NOW_KEY = '0xf0c365c3cf59d671eb72da0e7a4113c49f1f0515f462cdcf84e0f1d6045dfcbb'
 
 // ── SCALE decoders ─────────────────────────────────────────────────────────
 
@@ -44,17 +43,6 @@ function decodeActiveEra(hex) {
     if (v != null) return v
   }
   return read32(0)
-}
-
-/** Decode Timestamp.Now (u64 LE) → milliseconds since epoch as a Number. */
-function decodeTimestampMs(hex) {
-  if (!hex || hex === '0x') return null
-  const s = hex.startsWith('0x') ? hex.slice(2) : hex
-  if (s.length < 16) return null
-  let v = 0n
-  for (let i = 0; i < 8; i++)
-    v |= BigInt(parseInt(s.slice(i * 2, i * 2 + 2), 16)) << BigInt(i * 8)
-  return Number(v)
 }
 
 function msToUtcString(ms) {

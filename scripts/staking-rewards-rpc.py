@@ -534,12 +534,46 @@ def find_era_start_block(api, era, chain_head):
 
 # ── Reward event scanning ─────────────────────────────────────────────────────
 
-def find_reinvested(api, pool_id, era, era_end_block):
-    # type: (SubstrateInterface, int, int, int) -> int
-    """
-    Sum the ENJ reinvested into pool_id during era by scanning chain events.
+# Payout search range per era — keep in step with REWARD_SCAN_MAX /
+# REWARD_SCAN_QUIET in src/constants.js. Payouts land a variable distance after
+# the boundary (eras 1266-1268 paid at +41...+50), so the old fixed +40 window
+# silently dropped rewards.
+REWARD_SCAN_MAX     = 200   # blocks after the era boundary
+REWARD_SCAN_QUIET   = 20    # once every pool matched, stop after this many quiet blocks
+BLOCK_READ_ATTEMPTS = 3
 
-    The events fire in the blocks IMMEDIATELY AFTER the era boundary block:
+
+def _read_block_events(api, blk):
+    # type: (SubstrateInterface, int) -> list
+    """Read one block's events, retrying (and reconnecting) before giving up.
+
+    Raises the last error if every attempt fails: the caller must treat the
+    block as unread, never as a block without events.
+    """
+    last_err = None
+    for attempt in range(BLOCK_READ_ATTEMPTS):
+        try:
+            bh = api.get_block_hash(blk)
+            return api.get_events(block_hash=bh)
+        except Exception as e:  # network / decode errors from substrateinterface
+            last_err = e
+            if attempt < BLOCK_READ_ATTEMPTS - 1:
+                time.sleep(0.5 * 2 ** attempt)
+                if isinstance(e, (ConnectionError, OSError)) or "socket" in type(e).__name__.lower():
+                    try:
+                        api.connect_websocket()
+                    except Exception as re_err:
+                        print("  [RPC]  reconnect failed: {}".format(re_err))
+    raise last_err
+
+
+def scan_era_rewards(api, era, pool_ids, era_end_block):
+    # type: (SubstrateInterface, int, List[int], int) -> dict
+    """
+    Read era's payout blocks once and sum every wanted pool's reinvested ENJ.
+    Mirrors scanEraRewards() in src/utils/rewardEvents.js.
+
+    The events fire in the blocks after the era boundary:
       - NominationPools.RewardPaid(pool_id, era, validator_stash, reward, commission?)
         fires once per nominated validator; we sum max(reward - commission.amount, 0),
         i.e. net of the operator's commission (only the net amount actually compounds
@@ -547,58 +581,76 @@ def find_reinvested(api, pool_id, era, era_end_block):
       - NominationPools.EraRewardsProcessed(pool_id, era, reinvested, ...)
         fires once per pool and takes precedence if present.
 
-    era_end_block = first block of era+1 (i.e. where era transitions).
-    Events typically fire in the ~40 blocks immediately after that boundary.
-    Note: the 'era' field in both event types equals the actual era number (no offset).
+    era_end_block = first block of era+1. Blocks era_end_block ... +REWARD_SCAN_MAX
+    are read; the scan stops early once every pool is final, or every pool has
+    matched and REWARD_SCAN_QUIET blocks since the last match held nothing.
+
+    Returns {"rewards": {pool: int}, "unresolved": [pool], "failed": [pool],
+             "failed_blocks": [blk], "last_block": int}.
+    A pool is "failed" when any block could not be read (its sum may be short),
+    and "unresolved" when no payout was found in range. Neither is ever 0.
     """
-    scan_start = era_end_block         # the boundary block itself
-    scan_end   = era_end_block + 40    # scan up to 40 blocks after
+    acc = {pid: {"total": 0, "final": False, "matched": False} for pid in pool_ids}
+    failed_blocks = []
+    quiet = 0
+    last_block = era_end_block - 1
 
-    total = 0
-
-    for blk in range(scan_start, scan_end + 1):
+    for blk in range(era_end_block, era_end_block + REWARD_SCAN_MAX + 1):
+        last_block = blk
         try:
-            bh     = api.get_block_hash(blk)
-            events = api.get_events(block_hash=bh)
-        except Exception:
+            events = _read_block_events(api, blk)
+        except Exception as e:
+            print("  [RPC]  block {:,}: unreadable after {} attempts ({})".format(blk, BLOCK_READ_ATTEMPTS, e))
+            failed_blocks.append(blk)
+            quiet = 0
             continue
 
+        matches = 0
         for ev in events:
             try:
                 e     = ev.value
                 mod   = e.get("event", {}).get("module_id", "")
                 meth  = e.get("event", {}).get("event_id", "")
                 attrs = e.get("event", {}).get("attributes", {})
-
-                if mod != "NominationPools":
+                if mod != "NominationPools" or meth not in ("EraRewardsProcessed", "RewardPaid"):
                     continue
-
                 ev_pool = int(attrs.get("pool_id", -1))
                 ev_era  = int(attrs.get("era",     -1))
-
-                if ev_pool != pool_id or ev_era != era:
+                if ev_era != era or ev_pool not in acc:
                     continue
-
+                entry = acc[ev_pool]
+                matches += 1
+                entry["matched"] = True
                 if meth == "EraRewardsProcessed":
                     # Canonical single event — supersedes any RewardPaid sum
-                    total = int(attrs.get("reinvested", 0))
-                    print("  [RPC]  EraRewardsProcessed at block {:,}: {} ENJ".format(blk, to_enj(total)))
-                    return total
-
-                elif meth == "RewardPaid":
+                    entry["total"] = int(attrs.get("reinvested", 0))
+                    entry["final"] = True
+                elif not entry["final"]:
                     reward     = int(attrs.get("reward", 0))
                     commission = attrs.get("commission") or {}
                     comm_amt   = int(commission.get("amount", 0)) if isinstance(commission, dict) else 0
                     # Net of commission — only this amount actually compounds into the pool.
-                    total += max(reward - comm_amt, 0)
+                    entry["total"] += max(reward - comm_amt, 0)
+            except (AttributeError, TypeError, ValueError):
+                continue  # malformed event: cannot be attributed to a pool
 
-            except Exception:
-                continue
+        quiet = 0 if matches else quiet + 1
+        if all(v["final"] for v in acc.values()):
+            break
+        if all(v["final"] or v["matched"] for v in acc.values()) and quiet >= REWARD_SCAN_QUIET:
+            break
 
-    if total > 0:
-        print("  [RPC]  RewardPaid (summed, blocks {:,}-{:,}): {} ENJ".format(scan_start, scan_end, to_enj(total)))
-
-    return total
+    out = {"rewards": {}, "unresolved": [], "failed": [], "failed_blocks": failed_blocks, "last_block": last_block}
+    for pid, v in acc.items():
+        if not v["final"] and failed_blocks:
+            out["failed"].append(pid)
+        elif not v["final"] and not v["matched"]:
+            out["unresolved"].append(pid)
+        else:
+            out["rewards"][pid] = v["total"]
+    print("  [RPC]  Era {}: scanned blocks {:,}-{:,} (+0...+{})".format(
+        era, era_end_block, last_block, last_block - era_end_block))
+    return out
 
 
 # ── Main computation ──────────────────────────────────────────────────────────
@@ -637,10 +689,9 @@ def compute_rewards(api, address, start_era, end_era, extra_pool_ids=None):
     for era in range(start_era, end_era + 2):
         find_era_start_block(api, era, chain_head)
 
-    # Per-pool, per-era computation
-    results = []
+    # Pass 1: balances for every pool x era the address held.
+    held = {}  # type: Dict[tuple, dict]   # (pool_id, era) -> balances
     for pool_id in member_pools:
-        pool_accumulated = 0
         for era in range(start_era, end_era + 1):
             era_start = _era_block_cache.get(era)
             era_end   = _era_block_cache.get(era + 1)
@@ -685,12 +736,50 @@ def compute_rewards(api, address, start_era, end_era, extra_pool_ids=None):
             except Exception:
                 active_stake = 0
 
-            # Sum reward events in the blocks after the era boundary
-            print("  Pool {} / Era {}: scanning events after block {:,}...".format(pool_id, era, era_end))
-            reinvested = find_reinvested(api, pool_id, era, era_end)
+            held[(pool_id, era)] = {
+                "member_points": member_points, "total_points": total_points,
+                "active_stake": active_stake, "era_start": era_start, "era_end": era_end,
+            }
+
+    # Pass 2: read each era's payout blocks once for every pool held in it.
+    scans = {}  # type: Dict[int, dict]
+    for era in range(start_era, end_era + 1):
+        pools_in_era = [pid for pid in member_pools if (pid, era) in held]
+        if not pools_in_era:
+            continue
+        era_end = _era_block_cache.get(era + 1)
+        print("  Era {}: scanning payout blocks after {:,} for pool(s) {}...".format(era, era_end, pools_in_era))
+        scans[era] = scan_era_rewards(api, era, pools_in_era, era_end)
+
+    # Pass 3: rows, in the original pool-then-era order.
+    results = []
+    skipped = []
+    for pool_id in member_pools:
+        pool_accumulated = 0
+        for era in range(start_era, end_era + 1):
+            h = held.get((pool_id, era))
+            if h is None:
+                continue
+            scan = scans[era]
+            span = "{:,}-{:,}".format(h["era_end"], scan["last_block"])
+            if pool_id in scan["failed"]:
+                print("  Pool {} / Era {}: WARNING {} unreadable block(s) in {} — row omitted, not zero.".format(
+                    pool_id, era, len(scan["failed_blocks"]), span))
+                skipped.append((era, pool_id, "read failed"))
+                continue
+            if pool_id in scan["unresolved"]:
+                print("  Pool {} / Era {}: WARNING no payout found in blocks {} (expected range +0...+{}) — row skipped.".format(
+                    pool_id, era, span, REWARD_SCAN_MAX))
+                skipped.append((era, pool_id, "payout not found"))
+                continue
+
+            reinvested    = scan["rewards"].get(pool_id, 0)
+            member_points = h["member_points"]
+            total_points  = h["total_points"]
+            active_stake  = h["active_stake"]
 
             if reinvested == 0:
-                print("  Pool {} / Era {}: no reward events found.".format(pool_id, era))
+                print("  Pool {} / Era {}: payout events net to 0 ENJ after commission.".format(pool_id, era))
                 continue
 
             # Core formula: reward = (memberPoints x reinvested) / totalPoints
@@ -713,11 +802,16 @@ def compute_rewards(api, address, start_era, end_era, extra_pool_ids=None):
                 "reward":             reward,
                 "accumulated":        pool_accumulated,
                 "era_apy":            era_apy,
-                "era_start_block":    era_start,
+                "era_start_block":    h["era_start"],
                 "era_start_datetime": _era_datetime_cache.get(era, ''),
             })
             print("  Pool {} / Era {}: {} ENJ  (APY ~{:.2f}%)".format(
                 pool_id, era, to_enj(reward), era_apy))
+
+    if skipped:
+        print("\n  WARNING: {} era x pool reward(s) not included — totals are a lower bound:".format(len(skipped)))
+        for era, pool_id, why in skipped:
+            print("    Era {} / Pool {}: {}".format(era, pool_id, why))
 
     return results
 
